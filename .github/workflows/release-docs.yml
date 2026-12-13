@@ -1,0 +1,250 @@
+---
+name: Docs - build & deploy
+on:
+  push:
+    tags:
+      # for versions 0.### (before 1.0.0)
+      - "0.[0-9]+"
+      # after 1.0.0
+      - "[0-9]+.[0-9]+.[0-9]+"
+    branches:
+      - master
+  workflow_dispatch:
+
+# Serialize runs: this job both commits version snapshots to master and deploys
+# Pages, so concurrent runs would race. Queue rather than cancel so an in-flight
+# commit/deploy is never interrupted mid-push.
+#
+# `queue: max` lets up to 100 runs wait in line, normally in the order they
+# started waiting. Without it GitHub keeps only one waiting run per group and
+# cancels it when another run arrives. A tag run that is waiting would then be
+# cancelled by the next push to master, and that release's docs snapshot (the
+# built docs for that release) would never be committed or deployed. Every
+# master run waits its turn too, but a master run takes only a minute or two, so
+# a burst of pushes clears quickly. A run that arrives when 100 are already
+# waiting is cancelled, whatever its kind.
+concurrency:
+  group: docs-build-deploy
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  docs:
+    # Grant GITHUB_TOKEN the permissions required to make a Pages deployment
+    permissions:
+      contents: write # to commit the built version snapshots back to master
+      pages: write # to deploy to Pages
+      id-token: write # to verify the deployment originates from an appropriate source
+    # `actions/deploy-pages` requires the deploying job to declare the `github-pages`
+    # environment - without it the Pages API rejects the deployment with a 400
+    # ("Missing environment. Ensure your workflow's deployment job has an environment").
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy-pages.outputs.page_url }}
+    runs-on: ubuntu-latest
+    # Only run in original repo (not in forks)
+    if: github.repository == 'django-components/django-components'
+    env:
+      # The site is published at https://django-components.github.io/django-components/,
+      # i.e. under a GitHub *project* Pages subpath, not at the domain root. The build
+      # emits root-absolute URLs (/static, /docs, /v) unless told otherwise, so without
+      # this every stylesheet, script and image 404s on the deployed site.
+      DOCS_BASE_PATH: /django-components
+    steps:
+      ##############################
+      # SETUP
+      ##############################
+
+      # Authenticate with git with the Github App that has permission
+      # to push to master, in order to push benchmark results.
+      # See https://stackoverflow.com/a/79142962/9788634
+      - uses: actions/create-github-app-token@v3
+        id: app-token
+        with:
+          app-id: ${{ vars.RELEASE_BOT_APP_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_APP_PRIVATE_KEY }}
+
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          fetch-depth: 0
+
+      - name: Configure git account
+        run: |
+          git config user.name components-release-bot
+          git config user.email "components-release-bot@users.noreply.github.com"
+
+      # GitHub starts a run for a push to master on the commit that push made. Runs
+      # wait in line, so by the time this one starts, master can hold newer
+      # commits, such as the docs snapshot commit of a tag run (marked [skip ci],
+      # so it starts no run of its own). Deploying the pushed commit would then
+      # publish an older site over a newer one and drop that release's snapshot.
+      # Build from the newest commit on master instead, before dependencies are
+      # installed so they match it. Tag runs do the same in their own step below.
+      - name: Use the latest master
+        if: github.ref == 'refs/heads/master'
+        run: |
+          git fetch origin master
+          git checkout --detach FETCH_HEAD
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "latest"
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: |
+          uv sync --group docs
+          # NOTE: pin virtualenv to <20.31 until asv fixes it.
+          # See https://github.com/airspeed-velocity/asv/issues/1484
+          uv pip install --system pre-commit asv virtualenv==20.30
+
+      ###########################################
+      # RECORD BENCHMARK - ONLY ON PUSH TO MASTER
+      ###########################################
+
+      - name: Run benchmarks for tag
+        if: github.ref_type == 'tag' && github.event_name == 'push'
+        env:
+          # See https://github.com/github/docs/issues/21930
+          # And https://docs.github.com/en/actions/security-for-github-actions/security-guides/automatic-token-authentication
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          # Get the master branch so we can run benchmarks on it
+          git remote add upstream https://github.com/$REPO.git
+          git fetch origin master:master
+          git checkout master
+
+          # Get tag name
+          TAG=${GITHUB_REF#refs/tags/}
+          echo "TAG: $TAG"
+
+          # TODO: REMOVE ONCE FIXED UPSTREAM
+          # Fix for https://github.com/airspeed-velocity/asv_runner/issues/45
+          # Prepare virtual environment
+          # Currently, we have to monkeypatch the `timeit` function in the `timeraw` benchmark.
+          # The problem is that `asv` passes the code to execute via command line, and when the
+          # code is too big, it fails with `OSError: [Errno 7] Argument list too long`.
+          # So we have to tweak it to pass the code via STDIN, which doesn't have this limitation.
+          #
+          # 1. First create the virtual environment, so that asv generates the directories where
+          #    the monkeypatch can be applied.
+          echo "Creating virtual environment..."
+          uv run asv setup -v || true
+          echo "Virtual environment created."
+          # 2. Now let's apply the monkeypatch by appending it to the `timeraw.py` files.
+          # First find all `timeraw.py` files
+          echo "Applying monkeypatch..."
+          find .asv/env -type f -path "*/site-packages/asv_runner/benchmarks/timeraw.py" | while read -r file; do
+              # Add a newline and then append the monkeypatch contents
+              echo "" >> "$file"
+              cat "benchmarks/monkeypatch_asv_ci.txt" >> "$file"
+          done
+          echo "Monkeypatch applied."
+          # END OF MONKEYPATCH
+
+          # Prepare the profile under which the benchmarks will be saved.
+          # We assume that the CI machine has a name that is unique and stable.
+          # See https://github.com/airspeed-velocity/asv/issues/796#issuecomment-1188431794
+          echo "Preparing benchmarks profile..."
+          uv run asv machine --yes --machine ci-linux
+          echo "Benchmarks profile DONE."
+
+          # Run benchmarks for the current tag
+          # - `^` means that we mean the COMMIT of the tag's branch, not the BRANCH itself.
+          #       Without it, we would run benchmarks for the whole branch history.
+          #       With it, we run benchmarks FROM the tag's commit (incl) TO ...
+          # - `!` means that we want to select range spanning a single commit.
+          #       Without it, we would run benchmarks for all commits FROM the tag's commit
+          #       TO the start of the branch history.
+          #       With it, we run benchmarks ONLY FOR the tag's commit.
+          echo "Running benchmarks for tag ${TAG}..."
+          uv run asv run master^! -v
+          echo "Benchmarks for tag ${TAG} DONE."
+
+          # Generate benchmarks site
+          # This saves the HTML report in `benchmarks/report/` (see `asv.conf.json`),
+          # which the docs site copies verbatim as a static passthrough at build time.
+          echo "Generating benchmarks site..."
+          uv run asv publish
+          echo "Benchmarks site DONE."
+
+          # Commit benchmark results
+          echo "Staging and committing benchmark results..."
+          git add .asv/results/
+          git add benchmarks/report/
+          git commit -m "Add benchmark results for ${TAG}"
+          echo "Benchmark results committed."
+
+          # Push to the new branch
+          echo "Pushing benchmark results..."
+          git push origin master
+          echo "Benchmark results pushed to master."
+
+      ###########################################
+      # BUILD & COMMIT DOCS
+      ###########################################
+      # Only RELEASES (tags) are committed: the builder writes an immutable
+      # per-version snapshot into docs_site/versions/<version>/ and commits it to
+      # master - no gh-pages, no mike. The app-token checkout from the top of the
+      # job is reused to push to the protected master branch; each docs commit
+      # carries [skip ci] so committing back to master does not re-trigger this
+      # workflow. The `dev` version is NOT committed (feature 10.7) - it's built
+      # fresh into the deploy artifact by the assemble step below, so a plain
+      # master push deploys without adding any commit to master's history.
+
+      - name: Build & commit docs for a new tag
+        if: github.ref_type == 'tag' && github.event_name == 'push'
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          # Releases are tagged on master, so master's tip is the tagged commit.
+          # Build from master and commit the snapshot back to it.
+          git fetch origin master
+          git checkout master
+          git pull --ff-only origin master
+          (cd docs_site && uv run --group docs python manage.py build_docs --docs-version "${REF_NAME}" --alias latest)
+          (cd docs_site && uv run --group docs python manage.py docs_versions_check)
+          git restore uv.lock 2>/dev/null || true
+          git add docs_site/versions/
+          git commit -m "docs: build ${REF_NAME} [skip ci]"
+          git push origin master
+
+      ###########################################
+      # ASSEMBLE & DEPLOY TO GITHUB PAGES (6.4)
+      ###########################################
+      # The cutover deploy: assemble the full tree (current version at the root +
+      # every committed docs_site/versions/* snapshot under /v/*) and publish it
+      # to GitHub Pages. This replaces the old mkdocs/mike gh-pages deploy. Runs
+      # after the build-and-commit steps above, so the workspace already holds the
+      # freshly committed snapshots.
+      - name: Assemble deploy artifact
+        if: github.event_name != 'pull_request'
+        run: |
+          # dev is built fresh into /v/dev/ here (never committed - feature 10.7),
+          # labelled with the short SHA of the commit that was checked out and built,
+          # which can be newer than the commit that started this run.
+          SHORT_SHA=$(git rev-parse HEAD | cut -c1-7)
+          (cd docs_site && uv run --group docs python manage.py docs_assemble --dev-title "dev (${SHORT_SHA})")
+
+      - name: Configure GitHub Pages
+        if: github.event_name != 'pull_request'
+        uses: actions/configure-pages@v6
+
+      - name: Upload Pages artifact
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+      - name: Deploy to GitHub Pages
+        if: github.event_name != 'pull_request'
+        id: deploy-pages
+        uses: actions/deploy-pages@v5
